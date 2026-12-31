@@ -1,45 +1,57 @@
 """Free-cloud-only TRELLIS.2 bridge.
 
-This script runs on a GitHub-hosted runner and calls the Hugging Face
-TRELLIS.2 Space API. It never loads a 3D model or uses the local machine GPU.
-
-The Hugging Face token is read only from HF_TOKEN. No token is written to
-files or logs.
+GitHub Actions runs only this lightweight client. All 3D inference is performed
+by the public Hugging Face microsoft/TRELLIS.2 ZeroGPU Space.
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import os
 from pathlib import Path
 
 SPACE = "microsoft/TRELLIS.2"
 
 
-def require_token() -> str:
-    token = os.environ.get("HF_TOKEN")
-    if not token:
-        raise SystemExit("HF_TOKEN GitHub secret is missing.")
-    return token
+def make_client():
+    """Connect to the public Space; authentication is optional."""
+    from gradio_client import Client
+
+    token = os.environ.get("HF_TOKEN", "").strip()
+    parameters = inspect.signature(Client).parameters
+
+    # gradio-client renamed hf_token to token in newer Gradio releases.
+    if token and "token" in parameters:
+        return Client(SPACE, token=token)
+    if token and "hf_token" in parameters:
+        return Client(SPACE, hf_token=token)
+    return Client(SPACE)
 
 
 def generate(args: argparse.Namespace) -> None:
-    token = require_token()
-    image_path = Path(args.image).resolve()
+    image_path = Path(args.image).expanduser().resolve()
     if not image_path.is_file():
-        raise SystemExit(f"Input image not found: {image_path}")
+        raise SystemExit(
+            f"Input image not found: {image_path}\n"
+            "Commit the image to the repository or change the workflow image_path input."
+        )
 
-    from gradio_client import Client, handle_file
+    from gradio_client import handle_file
 
-    print(f"Connecting to Hugging Face Space: {SPACE}")
-    print("CLOUD-ONLY MODE: no local AI/GPU inference is performed.")
-    # gradio_client 1.x uses hf_token; newer Gradio releases renamed this
-    # argument to token. The workflow pins gradio_client below 2, so use the
-    # 1.x-compatible spelling here.
-    client = Client(SPACE, hf_token=token)
+    print(f"Connecting to Hugging Face Space: {SPACE}", flush=True)
+    print("CLOUD-ONLY MODE: GitHub Actions does not run local AI/GPU inference.", flush=True)
+    if os.environ.get("HF_TOKEN"):
+        print("Using the optional HF_TOKEN secret for authenticated Space access.", flush=True)
+    else:
+        print("No HF_TOKEN secret supplied; connecting anonymously to the public Space.", flush=True)
 
-    # TRELLIS.2's current public Space exposes these inputs for /image_to_3d.
-    image_to_3d = client.submit(
+    client = make_client()
+
+    # These 15 inputs and defaults match the current public TRELLIS.2
+    # /image_to_3d endpoint. Keep them in sync with the Space's app.py.
+    print("Submitting image-to-3D request to Hugging Face ZeroGPU...", flush=True)
+    image_job = client.submit(
         handle_file(str(image_path)),
         int(args.seed),
         args.resolution,
@@ -49,11 +61,10 @@ def generate(args: argparse.Namespace) -> None:
         api_name="/image_to_3d",
     )
 
-    print("Waiting for cloud generation...")
-    state, _preview = image_to_3d.result()
+    print("Waiting for cloud generation. Free ZeroGPU may queue requests.", flush=True)
+    state, _preview = image_job.result()
 
-    # GLB extraction is a second cloud-GPU operation in the Space.
-    print("Requesting cloud GLB extraction...")
+    print("Requesting cloud-side GLB extraction...", flush=True)
     glb_job = client.submit(
         state,
         int(args.decimation),
@@ -62,10 +73,24 @@ def generate(args: argparse.Namespace) -> None:
     )
     glb_path, _download_path = glb_job.result()
 
+    if not glb_path:
+        raise RuntimeError("TRELLIS.2 completed without returning a GLB file path.")
+
+    source = Path(glb_path)
+    if not source.is_file():
+        raise RuntimeError(
+            "Gradio returned a GLB path that was not downloaded locally: "
+            f"{glb_path!r}"
+        )
+
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_bytes(Path(glb_path).read_bytes())
-    print(f"Cloud-generated GLB saved to: {output}")
+    output.write_bytes(source.read_bytes())
+
+    if output.stat().st_size < 1024:
+        raise RuntimeError("The generated GLB is unexpectedly small; refusing to upload it.")
+
+    print(f"SUCCESS: cloud-generated GLB saved to {output} ({output.stat().st_size:,} bytes).", flush=True)
 
 
 def main() -> None:
