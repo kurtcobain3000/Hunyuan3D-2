@@ -40,7 +40,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    timeout-minutes: 12
+    # ZeroGPU may queue free requests; allow time for queueing and extraction.
+    timeout-minutes: 30
     steps:
       - name: Checkout project
         uses: actions/checkout@v4
@@ -59,7 +60,8 @@ jobs:
           echo "This runner does not contain a 3D model and does not run CUDA inference."
           echo "AI generation is requested from Hugging Face TRELLIS.2 ZeroGPU."
           echo "No paid GPU selection is configured."
-          echo "If Hugging Face rejects the request because free quota is unavailable, the job stops."
+          echo "HF_TOKEN is optional for the public Space."
+          echo "Generation still depends on Hugging Face ZeroGPU availability and free quota."
 
       - name: Generate 3D in Hugging Face cloud
         env:
